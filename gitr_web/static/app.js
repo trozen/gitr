@@ -839,17 +839,25 @@ function fuzzyMatch(query, path) {
   const nameStart = path.lastIndexOf('/') + 1;
   const wordStart = (i) => i === 0 || '/._- '.includes(path[i - 1]) ||
     (path[i] !== p[i] && path[i - 1] === p[i - 1]);  // camelCase hump
+  // whether the query from k on still occurs, in order, after position j
+  const fits = (k, j) => {
+    for (; k < q.length && j !== -1; k++) j = p.indexOf(q[k], j + 1);
+    return j !== -1;
+  };
   // Greedy from each place the first character occurs; the best wins.
   let best = null;
   for (let start = p.indexOf(q[0]); start !== -1; start = p.indexOf(q[0], start + 1)) {
     const hits = [start];
     let i = start + 1;
     for (let k = 1; k < q.length; k++) {
-      // prefer the next word start holding the character, else the next one
+      // prefer the next word start holding the character, if the rest of the
+      // query still fits after it ("openq" in "x/open-optional-qualified-param"
+      // would jump to "param" and fail), else the next one
       let at = -1;
       for (let j = i; j < p.length; j++) {
         if (p[j] !== q[k]) continue;
-        if (j === i || wordStart(j)) { at = j; break; }
+        if (j === i) { at = j; break; }
+        if (wordStart(j) && fits(k + 1, j)) { at = j; break; }
         if (at === -1) at = j;
       }
       if (at === -1) return best;

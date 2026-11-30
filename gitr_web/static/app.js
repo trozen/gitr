@@ -567,13 +567,16 @@ function renderProjects(projects) {
     const head = el('div', 'row project', [el('span', 'grow', [el('span', 'pre', dir && dir + ' \u203a '), name])]);
     head.title = p.path;
     const group = el('div', 'group', [head]);
+    // the order to go back to when the filter is cleared
+    group.dataset.k = box.children.length;
     if (p.error) group.append(el('div', 'err', p.error));
-    for (const w of p.worktrees) {
+    for (const [k, w] of p.worktrees.entries()) {
       const rel = w.path === p.path ? '' : w.path.split('/').pop();
       const row = el('div', 'row wt', [el('span', 'grow branch', wtLabel(w)), el('span', 'dim', rel)]);
       row.title = w.path;
       row.dataset.wt = w.path;
-      row.dataset.hay = [p.group || '', p.name, wtLabel(w), rel].join(' ').toLowerCase();
+      row.dataset.rel = rel;
+      row.dataset.k = k;
       row.classList.toggle('active', w.path === current?.wt);
       worktrees.set(w.path, { p, w });
       row.addEventListener('click', () => { showSwitcher(false); openWorktree(w.path); });
@@ -732,29 +735,56 @@ function showSwitcher(on) {
   $('projects').querySelector('.wt.active')?.scrollIntoView({ block: 'nearest' });
 }
 
-// Every word typed has to appear in the project name, branch or folder.
+// Fuzzy matched as in go to file, against "project/branch" (the branch
+// counting as the name), else "project/folder", else every word anywhere;
+// while filtering, the best matches first and the projects by their best
+// one.
 // keep: the worktree to keep selected (the list was drawn anew), if shown.
 function filterSwitcher(keep) {
-  const words = $('switch-filter').value.toLowerCase().split(/\s+/).filter(Boolean);
-  let any = false;
+  const q = $('switch-filter').value;
+  const filtering = !!q.trim();
+  const box = $('projects'), none = box.querySelector('.none');
   // Recent only while nothing is typed: a match is in the full list anyway
-  const recent = $('projects').querySelector('.recent');
-  if (recent) recent.hidden = words.length > 0;
-  for (const g of $('projects').querySelectorAll('.group:not(.recent)')) {
-    let shown = 0;
+  const recent = box.querySelector('.recent');
+  if (recent) recent.hidden = filtering;
+  const groups = [];
+  for (const g of box.querySelectorAll('.group:not(.recent)')) {
+    const rows = [];
     for (const row of g.querySelectorAll('.wt')) {
-      row.hidden = !words.every((w) => row.dataset.hay.includes(w));
-      if (!row.hidden) shown++;
+      const { p, w } = worktrees.get(row.dataset.wt);
+      const branch = wtLabel(w), rel = row.dataset.rel, cut = projectName(p).length + 1;
+      const byName = fuzzyMatch(q, `${projectName(p)}/${branch}`);
+      // the folder only when the branch does not match: folders often repeat
+      // the project's name ("alpha-fix-login"), which would rank them above
+      // the main checkout for the project's name typed
+      const byDir = !byName && rel ? fuzzyMatch(q, `${projectName(p)}/${rel}`) : null;
+      let m = byName || byDir;
+      // else every word anywhere, in any order, below the fuzzy matches:
+      // "alpha login" for project alpha's folder alpha-fix-login
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const hay = [projectName(p), branch, rel].join(' ').toLowerCase();
+      if (!m && words.every((word) => hay.includes(word))) m = { score: -Infinity, hits: [] };
+      row.hidden = !m;
+      if (!m) continue;
+      const hits = new Set(m.hits), noHits = new Set();
+      row.querySelector('.branch').replaceChildren(...highlighted(branch, m === byName ? hits : noHits, cut));
+      row.querySelector('.dim').replaceChildren(...highlighted(rel, m === byDir ? hits : noHits, cut));
+      rows.push({ row, score: m.score, k: +row.dataset.k });
     }
-    g.hidden = words.length > 0 && !shown;
-    any ||= !g.hidden;
+    rows.sort((a, b) => (filtering && b.score - a.score) || a.k - b.k);
+    g.append(...rows.map((r) => r.row));
+    g.hidden = filtering && !rows.length;
+    groups.push({ g, score: rows[0]?.score ?? -Infinity, k: +g.dataset.k });
   }
-  $('projects').querySelector('.none').hidden = any;
+  groups.sort((a, b) => (filtering && b.score - a.score) || a.k - b.k);
+  for (const { g } of groups) box.insertBefore(g, none);
+  none.hidden = groups.some(({ g }) => !g.hidden);
   // the last worktree before this one (Enter goes back to it), else the
-  // current worktree while it matches, else the first match
+  // current worktree while it matches, else the first match; filtered,
+  // the best match
   const rows = visibleWorktrees();
   setSwitchSel((typeof keep === 'string' && rows.find((r) => r.dataset.wt === keep))
-               || (recent && !recent.hidden && rows[0]) || rows.find((r) => r.classList.contains('active')) || rows[0]);
+               || (filtering ? rows[0] : (recent && rows[0]) || rows.find((r) => r.classList.contains('active')) || rows[0]));
 }
 
 // for the arrows: a worktree listed in Recent is not selected again below
@@ -994,8 +1024,9 @@ function keyMatches(e, combo) {
   const key = KEY_NAMES[name] || name;
   // Ctrl is Cmd on a Mac
   if ((e.ctrlKey || e.metaKey) !== parts.includes('Ctrl') || e.altKey !== parts.includes('Alt')) return false;
-  // a symbol as typed, whatever Shift it took (? is Shift+/ on most layouts)
-  if (key.length === 1 && !/[a-z0-9]/i.test(key)) return e.key === key;
+  // a symbol or digit as typed, whatever Shift it took (? is Shift+/ on
+  // most layouts, 1 is Shift+& on AZERTY)
+  if (key.length === 1 && !/[a-z]/i.test(key)) return e.key === key;
   return e.shiftKey === parts.includes('Shift') && e.key.toLowerCase() === key.toLowerCase();
 }
 
@@ -1034,6 +1065,8 @@ const REVIEW_KEYS = { title: 'Outside text fields', rows: [
   { keys: ['v', 'Shift+V'], ids: ['hunk-viewed', 'file-viewed'], what: 'mark the cursor\u2019s hunk / file viewed (or not)', run: (c, i) => viewedCursor(i) },
   { keys: ['r'], ids: ['reload'], what: 'reload when the worktree changed',
     run: () => ($('changed').hidden ? flash('no changes to reload') : $('reload').click()) },
+  { keys: ['1', '2', '3'], ids: VIEWS.map((v) => 'view-' + v), what: 'left pane: changed files / comments / commits',
+    run: (c, i) => setView(VIEWS[i]) },
 ] };
 
 const cursorLine = () => editor.getPosition()?.lineNumber;
@@ -1648,6 +1681,7 @@ async function render(d, gen, state, since, restore, t0, k = null) {
 
 // What load() and showKept() do before the diff is there.
 function startLoad(wt, base, defaultBase, restore, commit) {
+  const opening = shown?.wt !== wt;
   if (shown && shown.wt !== wt) {
     flushPosition();
     keep();
@@ -1678,6 +1712,10 @@ function startLoad(wt, base, defaultBase, restore, commit) {
   changesAt = 0;
   $('removed').hidden = true;
   shown = null;
+  // PgUp / PgDn scroll a worktree just opened without a click first;
+  // focus in a field still shown (the base, a comment) is left there
+  const a = document.activeElement;
+  if (opening && (!a || a === document.body || a.closest('[hidden]'))) editor.focus();
   return { gen, state };
 }
 

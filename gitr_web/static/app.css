@@ -184,7 +184,7 @@ h2 .grow { flex: 1; }
 #qo-list .qo-name { flex: none; color: var(--fg); }
 #qo-list .qo-dir { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim);
   font-size: .92em; direction: rtl; text-align: left; }
-#qo-list .hl { color: var(--hunk); font-weight: 600; }
+#qo-list .hl, #projects .hl { color: var(--hunk); font-weight: 600; }
 #qo-list .n { font-family: monospace; font-size: .92em; }
 #qo-list .st { font-family: var(--mono); width: 1ch; text-align: center; }
 /* the keys' column as wide as the longest */
@@ -192,7 +192,7 @@ h2 .grow { flex: 1; }
         padding: 2px 14px 8px; overflow-y: auto; font-size: var(--sidebar-px); }
 #keys h2 { grid-column: 1 / -1; padding: 8px 0 2px; }
 #keys .row { display: contents; }
-#keys .row > * { padding: 2px 0; }
+#keys .row > * { padding: 2px 0; white-space: normal; }
 #keys kbd { font-family: var(--mono); font-size: .92em; color: var(--hunk); }
 .pop .none { padding: 2px 12px 6px; color: var(--dim); }
 /* the base field drawn as a dropdown, which it also is (the base picker) */

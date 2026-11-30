@@ -209,8 +209,9 @@ it alone. Its output goes to herdr's state directory for the plugin
 (`~/.local/state/herdr/plugins/gitr/gitr-serve.log`).
 
 The plugin follows this repository's release branch, which moves only at
-releases; `--ref <tag>` installs a given one. `gitr serve --herdr` does the
-same without the plugin.
+releases; `--ref <tag>` installs a given one, and `--ref devel` follows
+development (`herdr plugin install trozen/gitr/herdr-plugin --ref devel`).
+`gitr serve --herdr` does the same without the plugin.
 
 To update it:
 

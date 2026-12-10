@@ -82,6 +82,37 @@ MAX_OLDER = 1000  # commits before the base the commits pane may ask for
 UNCOMMITTED = 'uncommitted'  # the commits pane's row for the working tree
 UNTRACKED = 'untracked'  # ... for the untracked files, above it
 ALL = 'all'  # ... for the whole review, as the older end of a range
+# A branch with no worktree of its own is reviewed read-only in its
+# repository (diffs, logs and files read from git need no working tree),
+# under the key "<repo>//<branch>": a real path never holds "//", so the key
+# cannot be a worktree's.
+BRANCH_SEP = '//'
+MAX_BRANCHES = 50  # per project, the most recently committed to
+
+
+class View:
+    """What a page's `wt` names: a worktree (tip HEAD), or a branch without
+    one, read in its repository (`cwd`) at the branch's tip."""
+    def __init__(self, key: str, cwd: str, repo: str, branch: 'str | None' = None) -> None:
+        self.key, self.cwd, self.repo, self.branch = key, cwd, repo, branch
+        self.tip = f'refs/heads/{branch}' if branch else 'HEAD'
+        # a branch's viewed marks are its own, not the main checkout's review
+        self.gitr_dir = Path(cwd) / '.gitr' / ('branches/' + branch if branch else '')
+
+    def stamps(self) -> dict:
+        """When the comments and the viewed marks last changed (a branch view
+        has no comments)."""
+        return {'review': 0 if self.branch else gitr_stamp(self.cwd, 'review.json'),
+                'viewed': file_stamp(self.gitr_dir / 'viewed.json')}
+
+
+def view_key(wt: str) -> str:
+    """The key documents and settings are kept under, without asking git
+    (see State.view for the checked one)."""
+    if BRANCH_SEP in wt:
+        repo, branch = wt.split(BRANCH_SEP, 1)
+        return os.path.realpath(repo) + BRANCH_SEP + branch
+    return os.path.realpath(wt)
 
 
 # --git helpers ---------------------------------------------------------------
@@ -123,6 +154,23 @@ def list_worktrees(repo: str) -> list[dict]:
         elif key in ('bare', 'prunable'):
             cur[key] = True
     return [w for w in wts if not w.get('bare') and not w.get('prunable')]
+
+
+def free_branches(repo: str, worktrees: list[dict]) -> list[dict]:
+    """The local branches no worktree has checked out, most recently
+    committed to first, for reviewing one without checking it out."""
+    taken = {w['branch'] for w in worktrees if w.get('branch')}
+    out = git(repo, 'for-each-ref', '--sort=-committerdate',
+              # lstrip, not short: a branch named like a tag is shortened to heads/<name>
+              '--format=%(refname:lstrip=2)%00%(objectname:short=10)', 'refs/heads')
+    branches = []
+    for line in out.splitlines():
+        name, head = line.split('\0')
+        if name not in taken:
+            branches.append({'branch': name, 'head': head})
+            if len(branches) >= MAX_BRANCHES:
+                break
+    return branches
 
 
 def default_base(repo: str) -> str:
@@ -606,16 +654,37 @@ class State:
                     real = os.path.realpath(w['path'])
                     w['settings'] = saved['worktrees'].get(real)
                     w['position'] = saved['positions'].get(real)
+                # the start of its branch views' keys, for one the list lacks
+                entry['branchRoot'] = os.path.realpath(r['path']) + BRANCH_SEP
+                entry['branches'] = free_branches(r['path'], entry['worktrees'])
+                for b in entry['branches']:
+                    b['key'] = entry['branchRoot'] + b['branch']
+                    b['settings'] = saved['worktrees'].get(b['key'])
+                    b['position'] = saved['positions'].get(b['key'])
             except GitError as e:
                 entry['error'] = str(e)
                 entry['worktrees'] = []
             out.append(entry)
         return out
 
-    def check_worktree(self, wt: str) -> str:
-        """Only worktrees of configured projects may be read, so the server
-        cannot be pointed at an arbitrary directory."""
-        return self._find_worktree(wt)[0]
+    def view(self, wt: str) -> View:
+        """A worktree of a configured project, or one's branch that has no
+        worktree (BRANCH_SEP). Only those may be read, so the server cannot be
+        pointed at an arbitrary directory."""
+        if BRANCH_SEP not in wt:
+            cwd, repo = self._find_worktree(wt)
+            return View(cwd, cwd, repo)
+        repo, branch = wt.split(BRANCH_SEP, 1)
+        repo = os.path.realpath(repo)
+        for r in self.repos:
+            if 'error' in r or os.path.realpath(r['path']) != repo:
+                continue
+            if not branch or branch.startswith('-') or not git(
+                    repo, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}',
+                    ok_codes=(0, 1)).strip():
+                raise GitError(f'no branch {branch} in {repo}')
+            return View(repo + BRANCH_SEP + branch, repo, r['path'], branch)
+        raise GitError(f'not a configured repository: {repo}')
 
     def _find_worktree(self, wt: str) -> 'tuple[str, str]':
         wt = os.path.realpath(wt)
@@ -643,7 +712,8 @@ class State:
                 'positions': dict(obj.get('positions') or {})}
 
     def save_settings(self, req: dict) -> dict:
-        wt, repo = self._find_worktree(str(req['wt']))
+        v = self.view(str(req['wt']))
+        wt, repo = v.key, v.repo
         # wrap and collapse re-indent are kept per browser, the untracked
         # files are a row of the commits pane: only the base is left here
         settings = {'base': str(req['base'])}
@@ -651,19 +721,23 @@ class State:
         # is a branch or tag carries over; a commit (a hash, HEAD~3) belongs
         # to the worktree it was picked in, so the project keeps its base.
         is_ref = not settings['base'].startswith('-') and bool(
-            git(wt, 'rev-parse', '--verify', '--quiet', '--symbolic-full-name', settings['base'],
+            git(v.cwd, 'rev-parse', '--verify', '--quiet', '--symbolic-full-name', settings['base'],
                 ok_codes=(0, 1)).strip())
         with self._settings_lock:
             saved = self._load_settings()
             saved['worktrees'][wt] = settings
             project = dict(settings)
-            if not is_ref:
+            if v.branch:
+                # a branch looked at against some base sets no start for worktrees
+                project = saved['projects'].get(repo)
+            elif not is_ref:
                 old = saved['projects'].get(repo, {}).get('base')
                 if old:
                     project['base'] = old
                 else:
                     del project['base']
-            saved['projects'][repo] = project
+            if not v.branch:
+                saved['projects'][repo] = project
             self._write_settings(saved)
         return {'settings': settings, 'project': project}
 
@@ -671,7 +745,7 @@ class State:
         """Where the view was in a worktree's diff: a file and a line in it.
         Kept apart from the settings: a new worktree takes its project's last
         settings, but a position only means something in its own diff."""
-        wt = self.check_worktree(str(req['wt']))
+        wt = self.view(str(req['wt'])).key
         pos = req.get('pos')
         pos = {'file': str(pos['file']), 'at': int(pos.get('at') or 0),
                'off': int(pos.get('off') or 0)} if isinstance(pos, dict) else None
@@ -701,20 +775,24 @@ class State:
         as git show has it, the uncommitted changes or the untracked files
         alone, or a range (commit_range). `since` names the diff a reload
         replaces, whose lines the new one's are compared with."""
-        wt = self.check_worktree(wt)
+        v = self.view(wt)
+        wt, key = v.cwd, v.key
+        if v.branch and commit and (commit in (UNCOMMITTED, UNTRACKED) or commit.endswith(
+                ('..' + UNCOMMITTED, '..' + UNTRACKED)) or commit.startswith(UNCOMMITTED + '..')):
+            raise GitError('a branch without a worktree has no working tree')
         t0 = time.perf_counter()
-        mb = merge_base(wt, base)
+        mb = merge_base(wt, base, v.tip)
         # Taken before the diff: an edit landing while the diff runs then
         # shows up as a change instead of hiding in the baseline.
-        head = git(wt, 'rev-parse', 'HEAD').strip()
+        head = git(wt, 'rev-parse', v.tip).strip()
         # A view with the untracked files changes when they do.
         with_untracked = shows_untracked(commit)
-        fps = fingerprint(wt, mb, with_untracked)
+        fps = view_fingerprint(v, mb, with_untracked)
         prefix: list[str] = []
         shown = None
         newer = None
         if not commit:
-            text = diff_text(wt, mb, False)
+            text = review_text(v, mb)
         elif commit == UNCOMMITTED:
             text = diff_text(wt, 'HEAD', False)
             shown = {'hash': UNCOMMITTED}
@@ -732,12 +810,14 @@ class State:
             text = git(wt, 'diff', '--no-color', '--no-ext-diff', '--src-prefix=a/',
                        '--dst-prefix=b/', parents[0] if parents else EMPTY_TREE, sha)
             prefix, shown = commit_header(wt, sha)
-        ahead, behind = ahead_behind(wt, base)
+        ahead, behind = ahead_behind(wt, base, v.tip)
         t_git = time.perf_counter()
         diff_files = parse_diff(text)
         doc = Doc(diff_files, reindent, prefix)
         doc.head = head
         doc.base = base
+        if v.branch and not commit:
+            doc.read_file = blob_reader(wt, head)
         if commit:
             doc.commit = shown['hash']
             # comments go on the newer end's files: a commit's, or the worktree's
@@ -749,32 +829,32 @@ class State:
         news = None
         if since and not commit:
             with self._lock:
-                prev = self._baselines.get(f'{wt}\0{since}')
+                prev = self._baselines.get(f'{key}\0{since}')
             if prev is None:
                 # the server restarted, or the diff is too many loads back
                 news = {'missing': True}
             elif prev[0] == base:
                 news = new_since(prev[1], doc)
         t_doc = time.perf_counter()
-        doc_id = hashlib.sha1(f'{wt}\0{base}\0{time.time()}'.encode()).hexdigest()[:16]
+        doc_id = hashlib.sha1(f'{key}\0{base}\0{time.time()}'.encode()).hexdigest()[:16]
         with self._lock:
-            self._docs[f'{wt}\0{doc_id}'] = doc
+            self._docs[f'{key}\0{doc_id}'] = doc
             self._evict_docs()
             if not commit:
-                self._baselines[f'{wt}\0{doc_id}'] = (base, baseline(doc))
+                self._baselines[f'{key}\0{doc_id}'] = (base, baseline(doc))
                 # a kept document's stays: reload compares with it
                 old = [k for k in self._baselines if k not in self._docs]
                 for k in old[:max(0, len(self._baselines) - MAX_BASELINES)]:
                     del self._baselines[k]
         return {
-            'id': doc_id, 'worktree': wt, 'base': base, 'mergeBase': mb[:10],
+            'id': doc_id, 'worktree': key, 'base': base, 'mergeBase': mb[:10],
             'mergeBaseCommit': commit_summary(wt, mb),
             'ahead': ahead, 'behind': behind, 'commit': shown,
             'fingerprint': fps[with_untracked], 'fingerprintAll': fps[1],
             'fingerprintKind': 'all' if with_untracked else 'tracked',
             'text': '\n'.join(doc.lines), 'kinds': ''.join(doc.kinds),
             'oldNo': doc.old_no, 'newNo': doc.new_no, 'files': doc.files,
-            'hunks': doc.hunks, **self.viewed(wt, doc),
+            'hunks': doc.hunks, **self.viewed(v, doc),
             'news': news,
             'timing': {'git_ms': round((t_git - t0) * 1000),
                        'doc_ms': round((t_doc - t_git) * 1000)},
@@ -784,9 +864,10 @@ class State:
         """What a reload would bring, measured against the loaded diff: the
         commits HEAD moved by, and the changed lines (the diff's + and -
         lines) that would appear or go, per file."""
-        wt = self.check_worktree(wt)
-        doc = self._doc(wt, doc_id)
-        head = git(wt, 'rev-parse', 'HEAD').strip()
+        v = self.view(wt)
+        wt = v.cwd
+        doc = self._doc(v.key, doc_id)
+        head = git(wt, 'rev-parse', v.tip).strip()
         commits, rewritten = 0, False
         if head != doc.head:
             try:
@@ -797,7 +878,7 @@ class State:
                 rewritten = True
         if doc.changed_lines is None:
             return {'commits': commits, 'rewritten': rewritten}
-        now_files = parse_diff(diff_text(wt, merge_base(wt, base), False))
+        now_files = parse_diff(review_text(v, merge_base(wt, base, v.tip)))
         now = changed_lines(now_files)
         sigs = {df.path: file_sig(df) for df in now_files}
         files = add = rem = 0
@@ -818,14 +899,18 @@ class State:
                 'files': files, 'add': add, 'del': rem}
 
     def commits(self, wt: str, base: str, older: int = 0, on_base: bool = False) -> dict:
-        wt = self.check_worktree(wt)
-        changed, untracked = worktree_status(wt)
-        return {'commits': list_commits(wt, base, older, on_base), 'uncommitted': changed, 'untracked': untracked,
-                'head': git(wt, 'rev-parse', 'HEAD').strip(), 'baseTip': base_tip(wt, base),
-                'refs': refs_stamp(wt)}
+        v = self.view(wt)
+        wt = v.cwd
+        changed, untracked = (False, 0) if v.branch else worktree_status(wt)
+        return {'commits': list_commits(wt, base, older, on_base, v.tip), 'uncommitted': changed,
+                'untracked': untracked, 'head': git(wt, 'rev-parse', v.tip).strip(),
+                'baseTip': base_tip(wt, base), 'refs': refs_stamp(wt)}
 
     def commit_marks(self, wt: str, base: str) -> dict:
-        wt = self.check_worktree(wt)
+        v = self.view(wt)
+        if v.branch:
+            return {'marks': {}, 'stamp': 0}
+        wt = v.cwd
         with self._review_lock:
             store = ReviewStore(Path(wt) / '.gitr')
         return {'marks': comment_commits(wt, base, store),
@@ -833,26 +918,25 @@ class State:
 
     # --viewed marks: .gitr/viewed.json in each worktree
 
-    def viewed(self, wt: str, doc: 'Doc') -> dict:
-        stamp = gitr_stamp(wt, 'viewed.json')
-        stored = ViewedStore(Path(wt) / '.gitr').load()
+    def viewed(self, v: View, doc: 'Doc') -> dict:
+        stamp = v.stamps()['viewed']
+        stored = ViewedStore(v.gitr_dir).load()
         return {'viewed': [h[2] for h in doc.hunks if h[2] in stored], 'viewedStamp': stamp}
 
     def all_viewed(self, wt: str) -> dict:
         """Every stored key: the page picks its own hunks', so this needs no
         document the server may have dropped from its cache since."""
-        wt = self.check_worktree(wt)
-        stamp = gitr_stamp(wt, 'viewed.json')
-        return {'viewed': list(ViewedStore(Path(wt) / '.gitr').load()), 'viewedStamp': stamp}
+        v = self.view(wt)
+        return {'viewed': list(ViewedStore(v.gitr_dir).load()), 'viewedStamp': v.stamps()['viewed']}
 
     def mark_viewed(self, req: dict) -> dict:
-        wt = self.check_worktree(req['wt'])
+        v = self.view(str(req['wt']))
         keys = req['keys']
         if not (isinstance(keys, list) and all(isinstance(k, str) for k in keys)):
             raise ValueError('keys must be a list of strings')
-        if not ViewedStore(Path(wt) / '.gitr').mark(keys, bool(req['viewed'])):
-            raise GitError(f'cannot write {wt}/.gitr/viewed.json')
-        return {'viewedStamp': gitr_stamp(wt, 'viewed.json')}
+        if not ViewedStore(v.gitr_dir).mark(keys, bool(req['viewed'])):
+            raise GitError(f'cannot write {v.gitr_dir}/viewed.json')
+        return {'viewedStamp': v.stamps()['viewed']}
 
     def _export_doc(self, wt: str, doc: 'Doc') -> 'Doc':
         """The agent export (copy for agent) always describes the
@@ -879,8 +963,7 @@ class State:
             total -= len(self._docs.popitem(last=False)[1].lines)
 
     def has_doc(self, wt: str, doc_id: str) -> bool:
-        wt = self.check_worktree(wt)
-        key = f'{wt}\0{doc_id}'
+        key = f'{self.view(wt).key}\0{doc_id}'
         with self._lock:
             if key not in self._docs:
                 return False
@@ -890,7 +973,7 @@ class State:
 
     def _doc(self, wt: str, doc_id: str) -> 'Doc':
         with self._lock:
-            key = f'{os.path.realpath(wt)}\0{doc_id}'
+            key = f'{view_key(wt)}\0{doc_id}'
             doc = self._docs.get(key)
             if doc is not None:
                 self._docs.move_to_end(key)
@@ -902,8 +985,11 @@ class State:
     # comments` and `gitr export`, which an agent reads them with.
 
     def comments(self, wt: str, doc_id: str) -> dict:
-        wt = self.check_worktree(wt)
-        doc = self._doc(wt, doc_id)
+        v = self.view(wt)
+        doc = self._doc(v.key, doc_id)
+        if v.branch:
+            return {'comments': [], 'elsewhere': 0, 'stamp': 0}
+        wt = v.cwd
         with self._review_lock:
             store = ReviewStore(Path(wt) / '.gitr')
             out, _ = resolve_comments(wt, doc, store)
@@ -913,7 +999,7 @@ class State:
         return out
 
     def save_comment(self, wt: str, doc_id: str, req: dict) -> dict:
-        wt = self.check_worktree(wt)
+        wt = self.worktree_only(wt)
         doc = self._doc(wt, doc_id)
         text = str(req.get('text') or '').strip('\n')
         kind = req.get('kind') if req.get('kind') in COMMENT_KINDS else 'note'
@@ -952,7 +1038,7 @@ class State:
         return out
 
     def clear_comments(self, wt: str, doc_id: str) -> dict:
-        wt = self.check_worktree(wt)
+        wt = self.worktree_only(wt)
         doc = self._doc(wt, doc_id)
         with self._review_lock:
             store = ReviewStore(Path(wt) / '.gitr')
@@ -962,11 +1048,17 @@ class State:
         return out
 
     def export(self, wt: str, doc_id: str) -> dict:
-        wt = self.check_worktree(wt)
+        wt = self.worktree_only(wt)
         doc = self._doc(wt, doc_id)
         with self._review_lock:
             _, items = resolve_comments(wt, self._export_doc(wt, doc), ReviewStore(Path(wt) / '.gitr'))
         return {'text': _format_export(items, list(COMMENT_KINDS)), 'count': len(items)}
+
+    def worktree_only(self, wt: str) -> str:
+        v = self.view(wt)
+        if v.branch:
+            raise GitError('a branch without a worktree is only viewed: no comments')
+        return v.cwd
 
     def word_ranges(self, wt: str, doc_id: str, first: int, last: int) -> list[int]:
         return self._doc(wt, doc_id).word_ranges(first, last)
@@ -992,8 +1084,12 @@ def line_sides(doc: 'Doc', ln: int) -> 'list[tuple[int, str, str]]':
 def gitr_stamp(wt: str, name: str) -> int:
     """When .gitr/<name> last changed, 0 if it does not exist: the page
     polls this to see a change from outside."""
+    return file_stamp(Path(wt) / '.gitr' / name)
+
+
+def file_stamp(path: Path) -> int:
     try:
-        return os.stat(os.path.join(wt, '.gitr', name)).st_mtime_ns
+        return os.stat(path).st_mtime_ns
     except OSError:
         return 0
 
@@ -1044,26 +1140,26 @@ def drop_review_md(wt: str) -> None:
         pass
 
 
-def merge_base(wt: str, base: str) -> str:
+def merge_base(wt: str, base: str, tip: str = 'HEAD') -> str:
     # The base comes from the browser; a leading dash would be read as an option.
     if not base or base.startswith('-'):
         raise GitError(f'invalid base: {base!r}')
-    return git(wt, 'merge-base', base, 'HEAD').strip()
+    return git(wt, 'merge-base', base, tip).strip()
 
 
 RECENT_COMMITS = 15
 REFS_PER_KIND = 200  # most recent first; repos with thousands of tags exist
 
 
-def list_refs(wt: str) -> dict:
+def list_refs(wt: str, tip: str = 'HEAD') -> dict:
     """Branches, remote branches and tags to offer as the base, most recent
-    first, each with how far HEAD is ahead of and behind it."""
+    first, each with how far the tip (HEAD) is ahead of and behind it."""
     fields = '%(refname)%00%(refname:short)'
     roots = ('refs/heads', 'refs/remotes', 'refs/tags')
     try:
         # ahead-behind counts every ref in one walk; git 2.41 and newer.
         out = git(wt, 'for-each-ref', '--sort=-committerdate',
-                  f'--format={fields}%00%(ahead-behind:HEAD)', *roots)
+                  f'--format={fields}%00%(ahead-behind:{tip})', *roots)
     except GitError:
         out = git(wt, 'for-each-ref', '--sort=-committerdate', f'--format={fields}', *roots)
     kinds = {'refs/heads/': 'branch', 'refs/remotes/': 'remote', 'refs/tags/': 'tag'}
@@ -1081,7 +1177,8 @@ def list_refs(wt: str) -> dict:
             ref.update(ahead=int(ahead), behind=int(behind))
         refs.append(ref)
     try:
-        upstream = git(wt, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}').strip()
+        upstream = git(wt, 'rev-parse', '--abbrev-ref', '--symbolic-full-name',
+                       (tip.removeprefix('refs/heads/') if tip != 'HEAD' else '') + '@{u}').strip()
     except GitError:
         upstream = None
     # A base a few commits back: the branch's own line (first parents), so a
@@ -1089,7 +1186,7 @@ def list_refs(wt: str) -> dict:
     commits = []
     try:
         log = git(wt, 'log', '--first-parent', f'--max-count={RECENT_COMMITS}',
-                  '--format=%h%x00%s%x00%at', 'HEAD')
+                  '--format=%h%x00%s%x00%at', tip)
         for line in log.splitlines():
             h, subject, at = line.split('\0')
             commits.append({'name': h, 'subject': subject, 'time': int(at)})
@@ -1106,6 +1203,14 @@ def diff_text(wt: str, merge_base: str, untracked: bool) -> str:
     if untracked:
         text += untracked_diff(wt)
     return text
+
+
+def review_text(v: View, merge_base: str) -> str:
+    """The review's diff: to the working tree, or to a branch view's tip."""
+    if v.branch:
+        return git(v.cwd, 'diff', '--no-color', '--no-ext-diff', '--src-prefix=a/',
+                   '--dst-prefix=b/', merge_base, v.tip)
+    return diff_text(v.cwd, merge_base, False)
 
 
 def file_sig(df) -> str:
@@ -1420,7 +1525,7 @@ def removed_by(wt: str, mb: str, file: str, anchors: list) -> 'list[str | None]'
     return res
 
 
-def list_commits(wt: str, base: str, older: int = 0, on_base: bool = False) -> list[dict]:
+def list_commits(wt: str, base: str, older: int = 0, on_base: bool = False, tip: str = 'HEAD') -> list[dict]:
     """The commits in base..HEAD in graph order, newest first, then the
     boundary (the merge base, and anything merged in from base), as gitk
     lists them. Long ranges are cut at MAX_COMMITS. With `older`, the
@@ -1430,11 +1535,11 @@ def list_commits(wt: str, base: str, older: int = 0, on_base: bool = False) -> l
     as `gitk HEAD base` shows them), marked onBase and all in graph order."""
     if not base or base.startswith('-'):
         raise GitError(f'invalid base: {base!r}')
-    commits = _log_commits(wt, '--boundary', f'--max-count={MAX_COMMITS + 1}', f'{base}..HEAD')
+    commits = _log_commits(wt, '--boundary', f'--max-count={MAX_COMMITS + 1}', f'{base}..{tip}')
     if not commits:
         # Nothing since the base: git lists no boundary then, but the base
         # (its merge base with HEAD) is still what the review starts from.
-        commits = _log_commits(wt, '-n', '1', merge_base(wt, base), topo=False)
+        commits = _log_commits(wt, '-n', '1', merge_base(wt, base, tip), topo=False)
         commits[0]['boundary'] = True
     inside = [c for c in commits if not c['boundary']]
     if len(inside) > MAX_COMMITS:
@@ -1444,7 +1549,7 @@ def list_commits(wt: str, base: str, older: int = 0, on_base: bool = False) -> l
     elif older:
         commits = inside + older_commits(wt, [c for c in commits if c['boundary']], older)
     if on_base:
-        theirs = _log_commits(wt, f'--max-count={MAX_COMMITS + 1}', f'HEAD..{base}', topo=False)
+        theirs = _log_commits(wt, f'--max-count={MAX_COMMITS + 1}', f'{tip}..{base}', topo=False)
         if len(theirs) > MAX_COMMITS:
             theirs = theirs[:MAX_COMMITS]
             theirs[-1]['onBaseCut'] = True
@@ -1561,8 +1666,8 @@ def worktree_status(wt: str) -> 'tuple[bool, int]':
     return changed, untracked
 
 
-def ahead_behind(wt: str, base: str) -> tuple[int, int]:
-    behind, ahead = git(wt, 'rev-list', '--left-right', '--count', f'{base}...HEAD').split()
+def ahead_behind(wt: str, base: str, tip: str = 'HEAD') -> tuple[int, int]:
+    behind, ahead = git(wt, 'rev-list', '--left-right', '--count', f'{base}...{tip}').split()
     return int(ahead), int(behind)
 
 
@@ -1604,6 +1709,15 @@ def fingerprint(wt: str, merge_base: str, stat_untracked: bool) -> 'tuple[str, s
         if code != '??':
             tracked.update(part.encode())
     return tracked.hexdigest()[:16], every.hexdigest()[:16]
+
+
+def view_fingerprint(v: View, merge_base: str, stat_untracked: bool) -> 'tuple[str, str]':
+    """fingerprint(), for a branch view only its tip: nothing else changes."""
+    if v.branch:
+        tip = git(v.cwd, 'rev-parse', v.tip).strip()
+        fp = hashlib.sha1(f'{tip}\0{merge_base}\0'.encode()).hexdigest()[:16]
+        return fp, fp
+    return fingerprint(v.cwd, merge_base, stat_untracked)
 
 
 # --pushed changes ----------------------------------------------------------------
@@ -1736,7 +1850,8 @@ class Events:
         # settings change with every scroll and are no news
         sig = json.dumps([[p.get('group'), p['name'], p['path'], p.get('error'),
                            [[w['path'], w.get('branch'), w.get('head'), w.get('detached')]
-                            for w in p['worktrees']]] for p in projects])
+                            for w in p['worktrees']], [b['branch'] for b in p.get('branches', [])]]
+                          for p in projects])
         if sig != self.projects_sig:
             self.projects_sig = sig
             for st in streams:
@@ -1784,10 +1899,11 @@ def view_stamps(state: 'State', wt: str, base: str, untracked: bool) -> 'dict | 
     that cannot be checked now (a worktree gone, a base deleted): the page
     learns about those from the worktree list or its next load."""
     try:
-        wt = state.check_worktree(wt)
-        tracked, every = fingerprint(wt, merge_base(wt, base), untracked)
+        v = state.view(wt)
+        wt = v.cwd
+        tracked, every = view_fingerprint(v, merge_base(wt, base, v.tip), untracked)
         return {'fingerprint': tracked, 'fingerprintAll': every, 'baseTip': base_tip(wt, base), 'refs': refs_stamp(wt),
-                'review': gitr_stamp(wt, 'review.json'), 'viewed': gitr_stamp(wt, 'viewed.json')}
+                **v.stamps()}
     except (GitError, OSError, ValueError):
         return None
 
@@ -1949,19 +2065,19 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/commit-marks':
                 return self._json(self.state.commit_marks(q['wt'], q['base']))
             if url.path == '/api/refs':
-                return self._json(list_refs(self.state.check_worktree(q['wt'])))
+                v = self.state.view(q['wt'])
+                return self._json(list_refs(v.cwd, v.tip))
             if url.path == '/api/words':
                 return self._json(self.state.word_ranges(q['wt'], q['id'],
                                                          int(q['from']), int(q['to'])))
             if url.path == '/api/fingerprint':
-                wt = self.state.check_worktree(q['wt'])
-                mb = merge_base(wt, q['base'])
-                tracked, every = fingerprint(wt, mb, shows_untracked(q.get('commit')))
+                v = self.state.view(q['wt'])
+                wt = v.cwd
+                mb = merge_base(wt, q['base'], v.tip)
+                tracked, every = view_fingerprint(v, mb, shows_untracked(q.get('commit')))
                 return self._json({'fingerprint': tracked, 'fingerprintAll': every,
                                    'baseTip': base_tip(wt, q['base']), 'refs': refs_stamp(wt),
-                                   'review': gitr_stamp(wt, 'review.json'),
-                                   'viewed': gitr_stamp(wt, 'viewed.json'),
-                                   'version': page_version()})
+                                   **v.stamps(), 'version': page_version()})
             if url.path == '/api/changes':
                 return self._json(self.state.changes(q['wt'], q['id'], q['base']))
             if url.path == '/api/comments':

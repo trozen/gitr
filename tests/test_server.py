@@ -143,6 +143,77 @@ class CommitsTest(RepoTest):
         self.assertNotEqual(server.refs_stamp(r.path), before)
 
 
+class BranchViewTest(RepoTest):
+    """A branch with no worktree, reviewed read-only from the main checkout
+    under the key <repo>//<branch>."""
+
+    def setUp(self):
+        super().setUp()
+        r = self.repo
+        r.write('a.txt', 'one\n')
+        r.commit('init')
+        r.git('checkout', '-q', '-b', 'feature')
+        r.write('a.txt', 'one\ntwo\n')
+        r.commit('two')
+        r.git('checkout', '-q', 'main')
+        # the main checkout's own edit is not the branch's
+        r.write('a.txt', 'zero\none\n')
+        self.state = server.State([{'path': r.path, 'name': 'r'}])
+        self.key = r.path + server.BRANCH_SEP + 'feature'
+
+    def test_listed_with_its_key(self):
+        p = self.state.projects()[0]
+        self.assertEqual([b['branch'] for b in p['branches']], ['feature'])
+        self.assertEqual(p['branches'][0]['key'], self.key)
+        # a checked-out branch has its worktree instead
+        self.repo.git('worktree', 'add', '-q', os.path.join(self.repo.path, 'wt'), 'feature')
+        self.assertEqual(self.state.projects()[0]['branches'], [])
+
+    def test_diff_is_the_branchs(self):
+        d = self.state.diff(self.key, 'main')
+        self.assertEqual(d['worktree'], self.key)
+        self.assertIn('+two', d['text'])
+        self.assertNotIn('zero', d['text'])
+        self.assertEqual(d['ahead'], 1)
+        c = self.state.commits(self.key, 'main')
+        self.assertEqual([x['subject'] for x in c['commits'] if not x['boundary']], ['two'])
+        self.assertFalse(c['uncommitted'])
+        self.assertEqual(self.state.comments(self.key, d['id'])['comments'], [])
+
+    def test_read_only(self):
+        d = self.state.diff(self.key, 'main')
+        with self.assertRaises(server.GitError):
+            self.state.save_comment(self.key, d['id'], {'line': 1, 'text': 'x'})
+        with self.assertRaises(server.GitError):
+            self.state.diff(self.key, 'main', commit=server.UNCOMMITTED)
+
+    def test_named_like_a_tag(self):
+        self.repo.git('tag', 'feature', 'main')
+        p = self.state.projects()[0]
+        self.assertEqual([b['branch'] for b in p['branches']], ['feature'])
+        self.assertIn('+two', self.state.diff(self.key, 'main')['text'])
+
+    def test_viewed_marks_and_base_are_its_own(self):
+        d = self.state.diff(self.key, 'main')
+        self.state.mark_viewed({'wt': self.key, 'keys': [d['hunks'][0][2]], 'viewed': True})
+        self.assertEqual(self.state.diff(self.key, 'main')['viewed'], [d['hunks'][0][2]])
+        self.assertFalse(os.path.exists(os.path.join(self.repo.path, '.gitr', 'viewed.json')))
+        server.SETTINGS_PATH, saved = Path(self.repo.path) / 'web.json', server.SETTINGS_PATH
+        try:
+            self.state.save_settings({'wt': self.key, 'base': 'main~0'})
+            p = self.state.projects()[0]
+            self.assertEqual(p['branches'][0]['settings'], {'base': 'main~0'})
+            self.assertIsNone(p['settings'])
+        finally:
+            server.SETTINGS_PATH = saved
+
+    def test_unknown_branch_or_repo(self):
+        with self.assertRaises(server.GitError):
+            self.state.view(self.repo.path + server.BRANCH_SEP + 'nope')
+        with self.assertRaises(server.GitError):
+            self.state.view('/elsewhere' + server.BRANCH_SEP + 'feature')
+
+
 class HerdrReposTest(RepoTest):
     """--herdr: a pane's directory to the repo it belongs to."""
 

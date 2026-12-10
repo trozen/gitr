@@ -547,15 +547,19 @@ function renderProjects(projects) {
   // Settings and positions changed in this page may not have reached the
   // server yet; the copies here are the newer ones.
   for (const p of projects) {
-    for (const w of p.worktrees) {
+    for (const w of [...p.worktrees, ...(p.branches || []).map((b) => ({ ...b, path: b.key }))]) {
       const known = worktrees.get(w.path);
       if (!known) continue;
       if (known.p.settings) p.settings = known.p.settings;
-      if (known.w.settings) w.settings = known.w.settings;
-      if ('position' in known.w) w.position = known.w.position;
+      const into = w.key ? p.branches.find((b) => b.key === w.key) : w;
+      if (known.w.settings) into.settings = known.w.settings;
+      if ('position' in known.w) into.position = known.w.position;
     }
   }
   projectsSig = listSignature(projects);
+  // a branch view shown or linked to, should the list lack its branch
+  const unlisted = [current?.wt, new URLSearchParams(location.hash.slice(1)).get('wt')]
+    .filter(isBranchView).map((key) => worktrees.get(key) || { key });
   worktrees.clear();
   const box = $('projects');
   const sel = box.querySelector('.wt.sel')?.dataset.wt;
@@ -571,7 +575,7 @@ function renderProjects(projects) {
     group.dataset.k = box.children.length;
     if (p.error) group.append(el('div', 'err', p.error));
     for (const [k, w] of p.worktrees.entries()) {
-      const rel = w.path === p.path ? '' : w.path.split('/').pop();
+      const rel = wtFolder(p, w);
       const row = el('div', 'row wt', [el('span', 'grow branch', wtLabel(w)), el('span', 'dim', rel)]);
       row.title = w.path;
       row.dataset.wt = w.path;
@@ -582,8 +586,23 @@ function renderProjects(projects) {
       row.addEventListener('click', () => { showSwitcher(false); openWorktree(w.path); });
       group.append(row);
     }
+    // the branches no worktree has, listed while filtering: viewed read-only
+    for (const [k, b] of (p.branches || []).entries()) {
+      const w = { path: b.key, branch: b.branch, head: b.head, settings: b.settings,
+                  position: b.position, noWorktree: true };
+      const row = el('div', 'row wt free', [el('span', 'grow branch', b.branch), el('span', 'note', NO_WORKTREE)]);
+      row.title = `${b.branch}: ${NO_WORKTREE}, viewed read-only`;
+      row.dataset.wt = b.key;
+      row.dataset.rel = '';
+      row.dataset.k = p.worktrees.length + k;
+      row.classList.toggle('active', b.key === current?.wt);
+      worktrees.set(b.key, { p, w });
+      row.addEventListener('click', () => { showSwitcher(false); openWorktree(b.key); });
+      group.append(row);
+    }
     box.append(group);
   }
+  for (const u of unlisted) keepBranchView(projects, u.w?.path || u.key, u.w);
   box.append(el('div', 'none', 'no match'));
   renderRecent();
   filterSwitcher(sel);
@@ -609,8 +628,8 @@ function renderRecent() {
   const group = el('div', 'group recent', [el('h2', null, 'Recent')]);
   for (const path of paths) {
     const { p, w } = worktrees.get(path);
-    const rel = w.path === p.path ? '' : w.path.split('/').pop();
-    const row = el('div', 'row wt', [
+    const rel = wtFolder(p, w);
+    const row = el('div', 'row wt' + (w.noWorktree ? ' free' : ''), [
       el('span', 'grow', [el('span', 'pre', projectParts(p).filter(Boolean).join(' \u203a ') + ' \u203a '),
                           el('span', 'branch', wtLabel(w))]),
       el('span', 'dim', rel)]);
@@ -622,6 +641,18 @@ function renderRecent() {
   box.prepend(group);
 }
 
+// The list holds the 50 most recent branches without a worktree; the server
+// serves any of them, so a view of an older one (or a link to it) stays. One
+// a worktree has checked out since is gone: updateRemoved says so.
+function keepBranchView(projects, key, known) {
+  if (worktrees.has(key)) return;
+  const p = projects.find((q) => q.branchRoot && key.startsWith(q.branchRoot));
+  const branch = p && key.slice(p.branchRoot.length);
+  if (!p || p.worktrees.some((w) => w.branch === branch)) return;
+  worktrees.set(key, { p, w: { path: key, branch, noWorktree: true,
+                               settings: known?.settings, position: known?.position } });
+}
+
 function openWorktree(path) {
   const { p, w } = worktrees.get(path);
   if (path !== shown?.wt && kept.has(path)) return showKept(path);
@@ -629,6 +660,12 @@ function openWorktree(path) {
 }
 
 const wtLabel = (w) => w.branch || (w.head ? w.head + ' (detached)' : '?');
+// A branch no worktree has checked out, viewed read-only from its repository's
+// main checkout under the key "<repo>//<branch>" (the server's BRANCH_SEP).
+const NO_WORKTREE = 'no worktree';
+const isBranchView = (wt) => !!wt && wt.includes('//');
+// the folder a worktree's row shows: none for the main checkout
+const wtFolder = (p, w) => w.noWorktree ? NO_WORKTREE : w.path === p.path ? '' : w.path.split('/').pop();
 const projectName = (p) => (p.group ? p.group + '/' : '') + p.name;
 // a multi-repo directory's checkout as [its directory, the repo's folder]
 const projectParts = (p) => [p.group || '', p.name];
@@ -636,7 +673,8 @@ const projectParts = (p) => [p.group || '', p.name];
 function updateCrumb() {
   const entry = current && worktrees.get(current.wt);
   $('crumb-text').textContent = !current ? 'select a worktree'
-    : entry ? `${projectParts(entry.p).filter(Boolean).join(' \u203a ')} \u203a ${wtLabel(entry.w)}` : current.wt;
+    : entry ? `${projectParts(entry.p).filter(Boolean).join(' \u203a ')} \u203a ${wtLabel(entry.w)}`
+              + (entry.w.noWorktree ? ` (${NO_WORKTREE})` : '') : current.wt;
   $('crumb').title = (current ? current.wt + '\n' : '') + 'Switch project or worktree' + keyHint('crumb');
   // the version, and which worktree: several windows tell apart in the
   // taskbar; the server's title names its machine ("gitr - host")
@@ -730,9 +768,9 @@ function showSwitcher(on) {
   const f = $('switch-filter');
   f.value = '';
   renderRecent();
+  $('projects').scrollTop = 0;
   filterSwitcher();
   f.focus();
-  $('projects').querySelector('.wt.active')?.scrollIntoView({ block: 'nearest' });
 }
 
 // Fuzzy matched as in go to file, against "project/branch" (the branch
@@ -764,11 +802,11 @@ function filterSwitcher(keep) {
       const words = q.toLowerCase().split(/\s+/).filter(Boolean);
       const hay = [projectName(p), branch, rel].join(' ').toLowerCase();
       if (!m && words.every((word) => hay.includes(word))) m = { score: -Infinity, hits: [] };
-      row.hidden = !m;
-      if (!m) continue;
+      row.hidden = !m || (!filtering && row.classList.contains('free'));
+      if (row.hidden) continue;
       const hits = new Set(m.hits), noHits = new Set();
       row.querySelector('.branch').replaceChildren(...highlighted(branch, m === byName ? hits : noHits, cut));
-      row.querySelector('.dim').replaceChildren(...highlighted(rel, m === byDir ? hits : noHits, cut));
+      row.querySelector('.dim')?.replaceChildren(...highlighted(rel, m === byDir ? hits : noHits, cut));
       rows.push({ row, score: m.score, k: +row.dataset.k });
     }
     rows.sort((a, b) => (filtering && b.score - a.score) || a.k - b.k);
@@ -779,12 +817,12 @@ function filterSwitcher(keep) {
   groups.sort((a, b) => (filtering && b.score - a.score) || a.k - b.k);
   for (const { g } of groups) box.insertBefore(g, none);
   none.hidden = groups.some(({ g }) => !g.hidden);
-  // the last worktree before this one (Enter goes back to it), else the
-  // current worktree while it matches, else the first match; filtered,
-  // the best match
+  // filtered, the best match; else the last worktree before this one
+  // (Enter goes back to it), and without Recent nothing: the arrows start
+  // from the top
   const rows = visibleWorktrees();
   setSwitchSel((typeof keep === 'string' && rows.find((r) => r.dataset.wt === keep))
-               || (filtering ? rows[0] : (recent && rows[0]) || rows.find((r) => r.classList.contains('active')) || rows[0]));
+               || (filtering || recent ? rows[0] : null));
 }
 
 // for the arrows: a worktree listed in Recent is not selected again below
@@ -805,6 +843,8 @@ function moveSwitchSel(d, page) {
   const rows = visibleWorktrees();
   if (!rows.length) return;
   let i = rows.findIndex((r) => r.classList.contains('sel'));
+  // nothing selected yet: Down starts at the first row, Up at the last
+  if (i < 0) i = d > 0 ? -1 : rows.length;
   if (page) {
     const list = $('projects');
     const per = Math.max(1, Math.floor(list.clientHeight / rows[0].offsetHeight) - 1);
@@ -921,15 +961,18 @@ function renderQuickOpen() {
   });
   let k = 0;
   for (const [path, { p, w }] of worktrees) {
+    // branches without a worktree only while filtering, as in the switcher
+    if (w.noWorktree && !q.trim()) continue;
     const key = `${projectName(p)}/${wtLabel(w)}`;
     const m = fuzzyMatch(q, key);
-    if (m) wts.push({ wt: path, key, k, ...m });
+    if (m) wts.push({ wt: path, key, k, free: !!w.noWorktree, ...m });
     k++;
   }
-  // Unfiltered, the diff's own order; filtered, the best first.
+  // Unfiltered, the diff's own order; filtered, the best first, a worktree
+  // before a branch without one
   if (q.trim()) {
     files.sort((a, b) => b.score - a.score || a.i - b.i);
-    wts.sort((a, b) => b.score - a.score || a.k - b.k);
+    wts.sort((a, b) => b.score - a.score || a.free - b.free || a.k - b.k);
   }
   qoItems = [...files.slice(0, QO_MAX), ...wts];
   qoSel = 0;
@@ -942,8 +985,9 @@ function renderQuickOpen() {
       const { p, w } = worktrees.get(it.wt);
       const cut = projectName(p).length + 1;
       const hits = new Set(it.hits);
-      const rel = w.path === p.path ? '' : w.path.split('/').pop();
-      const row = el('div', 'row' + (n === qoSel ? ' sel' : '') + (it.wt === current?.wt ? ' current' : ''), [
+      const rel = wtFolder(p, w);
+      const row = el('div', 'row' + (n === qoSel ? ' sel' : '') + (it.wt === current?.wt ? ' current' : '')
+                     + (w.noWorktree ? ' free' : ''), [
         el('span', 'qo-name', highlighted(wtLabel(w), hits, cut)),
         el('span', 'qo-dir', [el('bdi', null, highlighted(projectName(p), hits, 0))]),
         el('span', 'n', rel),
@@ -1081,6 +1125,7 @@ const cursorLine = () => editor.getPosition()?.lineNumber;
 
 function commentCursorLine() {
   const ln = cursorLine();
+  if (isBranchView(current?.wt)) return flash(`${NO_WORKTREE}: viewed only, no comments`);
   if (!ln || !commentable(ln)) return flash('no line to comment on here');
   // the wheel scrolls without moving the cursor, so it may be out of view
   editor.revealLineInCenterIfOutsideViewport(ln);
@@ -1400,12 +1445,14 @@ function renderCommits() {
   const width = lanes * LANE_W;
   // The whole review is one of the choices: the row stays highlighted
   // while it is shown, and picking it again goes back from a commit.
+  const branchOnly = isBranchView(shown.wt);
   const all = el('div', 'row cm all', [el('span', null), el('span', 'subj', 'All changes'),
-                                       el('span', 'what', 'merge base to the working tree')]);
+                                       el('span', 'what', `merge base to the ${branchOnly ? 'branch' : 'working tree'}`)]);
   all.firstChild.style.width = width + 'px';
   all.firstChild.style.flex = 'none';
-  all.title = `The whole review: ${shown.base}'s merge base to the working tree, without the`
-    + ' untracked files (shift-click "Untracked files" to add them)';
+  all.title = branchOnly ? `The whole review: ${shown.base}'s merge base to the branch's last commit`
+    : `The whole review: ${shown.base}'s merge base to the working tree, without the`
+      + ' untracked files (shift-click "Untracked files" to add them)';
   all.dataset.hash = 'all';
   all.addEventListener('click', (e) => pickCommit('all', e.shiftKey));
   box.append(all);
@@ -1595,7 +1642,7 @@ function selectCommit(hash, keep = false) {
 // What the list shows; settings and positions are not part of it.
 function listSignature(projects) {
   return JSON.stringify(projects.map((p) => [p.group, p.name, p.path, p.error,
-    p.worktrees.map((w) => [w.path, w.branch, w.head, w.detached])]));
+    p.worktrees.map((w) => [w.path, w.branch, w.head, w.detached]), (p.branches || []).map((b) => b.branch)]));
 }
 
 // Agents add and remove worktrees and switch branches; the list follows,
@@ -1630,6 +1677,8 @@ async function checkVersion() {
 function updateRemoved() {
   const gone = !!shown && !worktrees.has(shown.wt);
   $('removed').hidden = !gone;
+  // (a deleted branch's view stays: its next load says the branch is gone)
+  $('removed').textContent = isBranchView(shown?.wt) ? 'branch checked out in a worktree now' : 'worktree removed';
   if (gone) $('changed').hidden = true;
 }
 
@@ -1704,6 +1753,9 @@ function startLoad(wt, base, defaultBase, restore, commit) {
   if (current?.wt !== wt || current?.base !== base) commitList = null;
   current = { wt, base, defaultBase: defaultBase || current?.defaultBase || base, commit };
   noteRecent(wt);
+  // read-only: no comments to count, copy or clear
+  $('review').hidden = isBranchView(wt);
+  $('changed-who').textContent = isBranchView(wt) ? 'branch' : 'worktree';
   // a single commit restored from the address is where a shift-click starts
   if (commit && !commit.includes('..') && !commitAnchor) commitAnchor = commit;
   // on the whole review, a shift-click goes from "All changes"
@@ -2551,7 +2603,7 @@ const COMMENT_KEYS = { title: 'Writing a comment', rows: [
     run: (c, i) => c.setKind(Object.keys(KIND_MARK)[i]) },
 ] };
 const PRESETS = [['okay', 'good'], ['wtf', 'bad'], ['why?', 'note'], ['nice', 'good'], ['no', 'bad']];
-const commentable = (ln) => doc && 'arci'.includes(doc.kinds[ln - 1] || 'x');
+const commentable = (ln) => doc && !isBranchView(current?.wt) && 'arci'.includes(doc.kinds[ln - 1] || 'x');
 const keyStr = (c) => (c.key ? c.key.join('\0') + '\0' + c.file : 'new\0' + c.line);
 
 function initComments() {

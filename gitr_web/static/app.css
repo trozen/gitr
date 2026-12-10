@@ -82,9 +82,14 @@ h2 .grow { flex: 1; }
 .project { font-weight: 600; cursor: default; }
 .project:hover { background: none; }
 .wt { padding-left: 24px; }
-/* picked with the arrows; the current worktree keeps its own highlight */
-#projects .wt.sel { box-shadow: inset 2px 0 0 var(--file); background: #2c2e3a; }
-#projects .wt.sel.active { background: var(--sel); }
+/* picked with the arrows, as in go to file; the current worktree only
+   marked, so that the selection is always the strongest row */
+#projects .wt.active { background: none; font-weight: 600; box-shadow: inset 2px 0 0 var(--dim); }
+#projects .wt.sel { background: var(--sel); box-shadow: inset 2px 0 0 var(--file); }
+#projects .wt.active:hover:not(.sel) { background: #2c2e3a; }
+/* a branch without a worktree, viewed read-only */
+#projects .wt.free .branch, #qo-list .row.free .qo-name { opacity: .75; }
+#projects .wt .note { color: var(--dim); font-style: italic; }
 .wt .branch { color: var(--file); }
 /* the multi-repo directory a checkout is in */
 .project .pre { color: var(--dim); }

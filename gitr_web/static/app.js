@@ -402,6 +402,19 @@ function aheadBehind(ahead, behind) {
 
 let baseRefs = null;   // /api/refs for the worktree the picker opened on
 let baseTyped = false; // the list filters only once the user types
+let baseSel = null;    // the name of the row picked with the arrows
+
+// The bases last loaded in this browser, per project, newest first.
+const RECENT_BASES_KEEP = 10, RECENT_BASES_SHOWN = 5;
+
+function noteRecentBase(wt, base) {
+  const entry = worktrees.get(wt);
+  if (!entry || !base) return;
+  // the stored lists: other tabs add to them too
+  const all = storedPrefs().recentBases || prefs.recentBases || {};
+  const list = [base, ...(all[entry.p.path] || []).filter((b) => b !== base)].slice(0, RECENT_BASES_KEEP);
+  setPref('recentBases', { ...all, [entry.p.path]: list });
+}
 
 function applyBase(name) {
   hideBasePicker();
@@ -425,6 +438,7 @@ async function showBasePicker() {
   $('base').setAttribute('aria-expanded', 'true');
   baseTyped = false;
   baseRefs = null;
+  baseSel = current.base;
   renderBaseList();
   const wt = current.wt;
   try {
@@ -436,7 +450,7 @@ async function showBasePicker() {
   }
 }
 
-// The default base first, then the upstream (what is not pushed yet), the
+// The default base first, then the ones last chosen, the upstream (what is not pushed yet), the
 // branches of the project's other worktrees (agents branch off each
 // other's work), and every branch, remote branch and tag, most recent first.
 function baseSections() {
@@ -446,6 +460,7 @@ function baseSections() {
   const refs = baseRefs?.refs || [];
   const sections = [
     ['default', [current.defaultBase]],
+    ['recent', (prefs.recentBases?.[entry?.p.path] || []).slice(0, RECENT_BASES_SHOWN)],
     ['upstream', baseRefs?.upstream ? [baseRefs.upstream] : []],
     ['other worktrees', others],
     ['recent commits', (baseRefs?.commits || []).map((c) => c.name)],
@@ -477,6 +492,7 @@ function renderBaseList() {
                                    el('span', 'ab', age(r.time))])
         : el('div', 'row', [el('span', 'grow ref', r.name), el('span', 'ab', aheadBehind(r.ahead, r.behind))]);
       row.setAttribute('role', 'option');
+      row.dataset.name = r.name;
       row.classList.toggle('active', r.name === current.base);
       if (r.ahead != null) row.title = `HEAD: ${r.ahead} ahead, ${r.behind} behind`;
       if (r.subject != null) row.title = `${r.name} ${r.subject}\nas the base: review the changes after this commit`;
@@ -487,6 +503,34 @@ function renderBaseList() {
   }
   if (!baseRefs) box.append(el('div', 'none', 'loading branches ...'));
   else if (!any) box.append(el('div', 'none', 'no match; Enter uses it as typed'));
+  const rows = baseRows();
+  setBaseSel(rows.find((r) => r.dataset.name === baseSel) || (baseTyped ? rows[0] : null), false);
+}
+
+// A name is listed once, though it may be in several sections.
+function baseRows() {
+  const seen = new Set();
+  return [...$('base-list').querySelectorAll('.row')].filter((r) => !seen.has(r.dataset.name) && seen.add(r.dataset.name));
+}
+
+function setBaseSel(row, scroll = true) {
+  $('base-list').querySelector('.row.sel')?.classList.remove('sel');
+  row?.classList.add('sel');
+  if (row && scroll) row.scrollIntoView({ block: 'nearest' });
+  if (scroll || row) baseSel = row?.dataset.name ?? null;
+}
+
+// as in the switcher: arrows wrap around, pages stop at the ends
+function moveBaseSel(d, page) {
+  const rows = baseRows();
+  if (!rows.length) return;
+  let i = rows.findIndex((r) => r.classList.contains('sel'));
+  if (i < 0) i = d > 0 ? -1 : rows.length;
+  if (page) {
+    const per = Math.max(1, Math.floor($('base-list').clientHeight / rows[0].offsetHeight) - 1);
+    i = Math.max(0, Math.min(rows.length - 1, i + d * per));
+  } else i = (i + d + rows.length) % rows.length;
+  setBaseSel(rows[i]);
 }
 
 function initBasePicker() {
@@ -494,7 +538,12 @@ function initBasePicker() {
   input.addEventListener('focus', () => { input.select(); showBasePicker(); });
   // also when the field already has the focus, e.g. after Enter
   input.addEventListener('click', () => { if (pop.hidden) showBasePicker(); });
-  input.addEventListener('input', () => { baseTyped = true; if (!pop.hidden) renderBaseList(); });
+  input.addEventListener('input', () => {
+    baseTyped = true;
+    // the first match is picked anew, unless the text names a row exactly
+    baseSel = input.value.trim();
+    if (!pop.hidden) renderBaseList();
+  });
   // The chevron opens and closes the list. preventDefault: the label
   // around it would focus the field, which opens it again.
   const chev = $('base-chev');
@@ -505,8 +554,13 @@ function initBasePicker() {
     else if (document.activeElement === input) showBasePicker();
     else input.focus();
   });
-  // Enter takes the text as typed: any ref or commit, listed or not.
+  // Enter takes the row picked, else the text as typed: any ref or commit,
+  // listed or not.
   input.addEventListener('keydown', (e) => {
+    if (!pop.hidden && runKeys(LIST_KEYS, e, {
+      move: moveBaseSel,
+      open: () => applyBase($('base-list').querySelector('.row.sel')?.dataset.name || input.value),
+    })) return;
     if (e.key === 'Enter') applyBase(input.value);
     // preventDefault: a search field's own Escape would empty it first
     if (e.key === 'Escape') { e.preventDefault(); input.value = current?.base || ''; hideBasePicker(); input.blur(); }
@@ -1153,7 +1207,7 @@ function viewedCursor(wholeFile) {
 }
 
 // the project switcher's and go to file's
-const LIST_KEYS = { title: 'In the switcher and go to file', rows: [
+const LIST_KEYS = { title: 'In the switcher, go to file and the base list', rows: [
   { keys: ['Up', 'Down'], what: 'select', run: (c, i) => c.move(i ? 1 : -1) },
   { keys: ['PgUp', 'PgDn'], what: 'a page further', run: (c, i) => c.move(i ? 1 : -1, true) },
   { keys: ['Enter'], what: 'open the selected one', run: (c) => c.open() },
@@ -1838,7 +1892,7 @@ async function showDiff(d, gen, state, since, restore, t0, k = null) {
   $('base').title = 'Any branch, tag or commit; click for a list' + keyHint('base');
   // only a base that loaded is worth remembering; a kept one was, and may
   // since have been changed in another tab
-  if (!k) saveSettings(wt, base);
+  if (!k) { saveSettings(wt, base); noteRecentBase(wt, base); }
   fileStarts = d.files.map((f) => f.start);
   let maxNo = 1;
   for (let i = 0; i < d.oldNo.length; i++) maxNo = Math.max(maxNo, d.oldNo[i], d.newNo[i]);

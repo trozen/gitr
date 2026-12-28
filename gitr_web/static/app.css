@@ -173,7 +173,9 @@ h2 .grow { flex: 1; }
 #basepop .ab { font-family: var(--mono); font-size: .92em; }
 #basepop .commit .subj { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
 #basepop .commit .ab { color: var(--dim); }
-#basepop .row.active { background: var(--sel); }
+/* as in the switcher: the current base only marked, the arrows' pick strongest */
+#basepop .row.active { background: none; font-weight: 600; box-shadow: inset 2px 0 0 var(--dim); }
+#basepop .row.sel { background: var(--sel); box-shadow: inset 2px 0 0 var(--file); }
 #switch-filter { margin: 8px; padding: 3px 6px; font: inherit; color: var(--fg); background: var(--bg);
   border: 1px solid var(--sel); border-radius: 3px; }
 #switch-filter:focus { outline: none; border-color: var(--file); }

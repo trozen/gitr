@@ -271,6 +271,7 @@ function setView(view) {
 }
 
 function initViews() {
+  $('reveal-file').addEventListener('click', () => { if (fileRows[activeFile]) revealFile(activeFile); });
   $('collapse-all').addEventListener('click', () => collapseAll(true));
   $('next-unviewed').addEventListener('click', () => jumpUnviewed(1));
   $('prev-unviewed').addEventListener('click', () => jumpUnviewed(-1));
